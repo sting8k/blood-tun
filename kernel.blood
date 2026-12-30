@@ -1,0 +1,61 @@
+namespace blood_tun
+
+/// The system calls this package makes. `main` provides `Live`; a test can put its own layer here
+/// and needs no device and no privileges.
+pub shareable service Kernel {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno };
+    fn connect(fd: i32, addr: SockaddrCtl, len: u32) -> i32 fails { std.os.Errno };
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno };
+    fn ioctl(fd: i32, request: u64, mut arg: Block) -> i32 fails { std.os.Errno };
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: Block, mut len: u32) -> i32 fails { std.os.Errno };
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno };
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno };
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno };
+    fn close(fd: i32) -> i32 fails { std.os.Errno };
+}
+
+/// What `main` provides to reach real devices.
+pub bundle Live = { Kernel.Live, Sys }
+
+pub layer Kernel.Live: Kernel needs { Sys } {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } { Sys.socket(domain, ty, proto)? }
+    fn connect(fd: i32, addr: SockaddrCtl, len: u32) -> i32 fails { std.os.Errno } { Sys.connect(fd, addr, len)? }
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } { Sys.open(path, flags)? }
+    fn ioctl(fd: i32, request: u64, mut arg: Block) -> i32 fails { std.os.Errno } { Sys.ioctl(fd, request, mut arg)? }
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: Block, mut len: u32) -> i32 fails { std.os.Errno } {
+        Sys.getsockopt(fd, level, name, mut value, mut len)?
+    }
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } { Sys.fcntl(fd, cmd, arg)? }
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } { Sys.read(fd, mut buf)? }
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } { Sys.write(fd, buf)? }
+    fn close(fd: i32) -> i32 fails { std.os.Errno } { Sys.close(fd)? }
+}
+
+/// The C functions behind `Kernel.Live`. Blood lets no test replace them, hence `Kernel`.
+pub shareable extern service Sys {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect(fd: i32, addr: SockaddrCtl, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn ioctl(fd: i32, request: u64, ...mut arg: Block) -> i32 fails { std.os.Errno } = "ioctl"
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: Block, mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+}
+
+/// Room for the C struct a call reads and fills in: an `ifreq` or macOS's `ctl_info`, 100 bytes
+/// at most.
+@repr(C)
+pub struct Block { pub bytes: [u8; 128] }
+
+/// macOS's `struct sockaddr_ctl`: which kernel control to connect to.
+@repr(C) @derive(Copy)
+pub struct SockaddrCtl {
+    pub len: u8
+    pub family: u8
+    pub sysaddr: u16
+    pub id: u32
+    pub unit: u32
+    pub reserved: [u32; 5]
+}

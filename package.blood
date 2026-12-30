@@ -1,0 +1,8 @@
+/// `blood_tun`: opens a TUN device on macOS or Linux and moves raw IP packets. It makes only the
+/// system calls listed here, through its own service, so a user need not open all of libc.
+Package {
+    name: "blood_tun"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["socket", "connect", "open", "ioctl", "getsockopt", "fcntl", "read", "write", "close"] }
+}

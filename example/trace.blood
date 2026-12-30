@@ -1,0 +1,37 @@
+namespace tun_example
+
+/// Says which system call failed and with which errno, except "nothing waiting" on `read`.
+layer Trace: blood_tun.Kernel needs { blood_tun.Kernel, std.sys.Stdio } {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } {
+        blood_tun.Kernel.socket(domain, ty, proto) catch { e => fail told("socket", e) }
+    }
+    fn connect(fd: i32, addr: blood_tun.SockaddrCtl, len: u32) -> i32 fails { std.os.Errno } {
+        blood_tun.Kernel.connect(fd, addr, len) catch { e => fail told("connect", e) }
+    }
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } {
+        blood_tun.Kernel.open(path, flags) catch { e => fail told("open", e) }
+    }
+    fn ioctl(fd: i32, request: u64, mut arg: blood_tun.Block) -> i32 fails { std.os.Errno } {
+        blood_tun.Kernel.ioctl(fd, request, mut arg) catch { e => fail told("ioctl", e) }
+    }
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: blood_tun.Block, mut len: u32) -> i32 fails { std.os.Errno } {
+        blood_tun.Kernel.getsockopt(fd, level, name, mut value, mut len) catch { e => fail told("getsockopt", e) }
+    }
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } {
+        blood_tun.Kernel.fcntl(fd, cmd, arg) catch { e => fail told("fcntl", e) }
+    }
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } {
+        blood_tun.Kernel.read(fd, mut buf) catch { e => fail told("read", e) }
+    }
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } {
+        blood_tun.Kernel.write(fd, buf) catch { e => fail told("write", e) }
+    }
+    fn close(fd: i32) -> i32 fails { std.os.Errno } {
+        blood_tun.Kernel.close(fd) catch { e => fail told("close", e) }
+    }
+}
+
+fn told(call: str, e: std.os.Errno) -> std.os.Errno needs { std.sys.Stdio } {
+    if e.code != std.os.EAGAIN { std.sys.Stdio.eprintln("$call failed: ${e.name()}, errno ${e.code}") }
+    e
+}

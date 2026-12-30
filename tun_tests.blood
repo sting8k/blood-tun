@@ -1,0 +1,163 @@
+namespace blood_tun
+
+/// What the fake kernel is told to do, and what it saw.
+struct World {
+    /// The call that fails, and how.
+    fail_at: str = ""
+    errno: i32 = 0
+    /// What the next `read` gives, header included.
+    incoming: Vec<u8> = []
+    open: u64 = 0
+    nonblocking: bool = false
+    close_on_exec: bool = false
+    wrote: Vec<u8> = []
+}
+
+layer FakeKernel(move world: Shared<Mutex<World>>): Kernel {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } { (world.with_mutex { w => try opened(mut w, "socket") })? }
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } {
+        world.with_mutex { w => {
+            w.nonblocking = flags & std.os.O_NONBLOCK != 0
+            w.close_on_exec = flags & std.os.O_CLOEXEC != 0
+        } }
+        (world.with_mutex { w => try opened(mut w, "open") })?
+    }
+    fn connect(fd: i32, addr: SockaddrCtl, len: u32) -> i32 fails { std.os.Errno } { (world.with_mutex { w => try step(w, "connect") })? }
+    fn ioctl(fd: i32, request: u64, mut arg: Block) -> i32 fails { std.os.Errno } { (world.with_mutex { w => try step(w, "ioctl") })? }
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: Block, mut len: u32) -> i32 fails { std.os.Errno } { (world.with_mutex { w => try step(w, "getsockopt") })? }
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } {
+        world.with_mutex { w => {
+            if cmd == std.os.F_SETFL { w.nonblocking = arg & std.os.O_NONBLOCK != 0 }
+            if cmd == std.os.F_SETFD { w.close_on_exec = arg & std.os.FD_CLOEXEC != 0 }
+        } }
+        (world.with_mutex { w => try step(w, "fcntl") })?
+    }
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } {
+        let _ = (world.with_mutex { w => try step(w, "read") })?
+        world.with_mutex { w => {
+            for i in 0..w.incoming.len() { buf[i] = w.incoming[i] }
+            w.incoming.len().to_i64()
+        } }
+    }
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } {
+        world.with_mutex { w => {
+            w.wrote.clear()
+            for b in buf { w.wrote.push(b) }
+            buf.len().to_i64()
+        } }
+    }
+    fn close(fd: i32) -> i32 { world.with_mutex { w => { w.open -= 1; 0 } } }
+}
+
+priv fn step(w: World, call: str) -> i32 fails { std.os.Errno } {
+    if w.fail_at == call { fail std.os.Errno { code: w.errno } }
+    0
+}
+
+priv fn opened(mut w: World, call: str) -> i32 fails { std.os.Errno } {
+    let _ = step(w, call)?
+    w.open += 1
+    50
+}
+
+/// Why opening fails when `call` does, and how many descriptors that leaves open.
+priv fn open_failing(os: std.os.Os, call: str) -> (Option<Error>, u64) {
+    let world = Shared.new_mutex(World { fail_at: call.clone(), errno: std.os.EIO })
+    defer Shared.release_mutex(move world)
+    let why: Option<Error> = provide { FakeKernel(world.share()) } {
+        match move (try open_on(os, "")) {
+            .Ok(t) => { Tun.close(move t); .None }
+            .Err(e) => .Some(e)
+        }
+    }
+    (why, world.with_mutex { w => w.open })
+}
+
+test "a step that fails names itself and leaves no descriptor open" {
+    for call in ["socket", "fcntl", "ioctl", "connect", "getsockopt"] {
+        assert open_failing(.MacOs, call) == (.Some(.Failed { call: call.clone(), errno: std.os.EIO }), 0)
+    }
+    for call in ["open", "ioctl"] {
+        assert open_failing(.Linux, call) == (.Some(.Failed { call: call.clone(), errno: std.os.EIO }), 0)
+    }
+    assert open_failing(.MacOs, "none") == (.None, 0) && open_failing(.Linux, "none") == (.None, 0)
+}
+
+test "the device never blocks and a child process does not inherit it" {
+    for os in [std.os.Os.MacOs, .Linux] {
+        let world = Shared.new_mutex(World {})
+        defer Shared.release_mutex(move world)
+        provide { FakeKernel(world.share()) } { Tun.close(open_on(os, "")?) }
+        assert world.with_mutex { w => w.nonblocking && w.close_on_exec }
+    }
+}
+
+/// Receives `incoming` at `offset`, sends the same packet back, and returns what the kernel got.
+priv fn echo(os: std.os.Os, incoming: [u8], offset: u64) -> Vec<u8> fails { Error, std.sys.IoError } {
+    let world = Shared.new_mutex(World { incoming: incoming.to_vec(), wrote: Vec.with_capacity<u8>(64) })
+    defer Shared.release_mutex(move world)
+    provide { FakeKernel(world.share()) } {
+        let t = open_on(os, "")?
+        defer Tun.close(move t)
+        let buf: [u8; 64] = [9; 64]
+        assert receive_and_send(t, mut buf, offset)?
+        assert buf[offset] == 0x60 && buf[offset + 1] == 7 && buf[offset + 2] == 9
+    }
+    world.with_mutex { w => w.wrote.clone() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn receive_and_send(t: Tun, mut buf: [u8], offset: u64) -> bool needs { Kernel } fails { std.sys.IoError } {
+    let .Some(packet) = t.recv(mut buf, offset)? else { return false }
+    let end = offset + packet.len()
+    end == offset + 2 && t.send(mut buf[..end], offset)?
+}
+
+test "a packet is at the offset on both systems, macOS's header hidden, without heap" {
+    for offset in [4u64, 16] {
+        assert echo(.MacOs, [0, 0, 0, 30, 0x60, 7], offset)? == [0, 0, 0, 30, 0x60, 7]
+        assert echo(.Linux, [0x60, 7], offset)? == [0x60, 7]
+    }
+}
+
+test "a packet that is empty or not IP is refused on both systems and not sent" {
+    for os in [std.os.Os.MacOs, .Linux] {
+        let world = Shared.new_mutex(World {})
+        defer Shared.release_mutex(move world)
+        provide { FakeKernel(world.share()) } {
+            let t = open_on(os, "")?
+            defer Tun.close(move t)
+            let bad: Vec<Vec<u8>> = [[0, 0, 0, 0], [0, 0, 0, 0, 0x05], [0, 0, 0, 0, 0x50, 1], [0, 0]]
+            for packet in bad {
+                let bytes = packet.clone()
+                assert (try t.send(mut bytes, 4)) is .Err(e) && e.kind is .Invalid
+            }
+        }
+        assert world.with_mutex { w => w.wrote.is_empty() }
+    }
+}
+
+priv fn ends_early(os: std.os.Os, incoming: [u8]) -> bool fails { Error } {
+    let _ = echo(os, incoming, 4) catch {
+        std.sys.IoError { kind, .. } => return kind is .UnexpectedEof,
+        _ => ?,
+    }
+    false
+}
+
+test "a read without a packet is an error, and nothing waiting is not" {
+    assert ends_early(.MacOs, [0, 0, 0, 2])? && ends_early(.MacOs, [0, 0])? && ends_early(.Linux, [])?
+    let world = Shared.new_mutex(World { fail_at: "read", errno: std.os.EAGAIN })
+    defer Shared.release_mutex(move world)
+    provide { FakeKernel(world.share()) } {
+        let t = open_on(.Linux, "")?
+        defer Tun.close(move t)
+        let buf: [u8; 64] = [0; 64]
+        assert t.recv(mut buf, 4)? is .None
+    }
+}
+
+test "macOS takes utun and a plain number" {
+    assert macos_unit("")? == 0 && macos_unit("utun0")? == 1 && macos_unit("utun65534")? == 65535
+    for name in ["utun", "utun007", "utun-1", "utun65535", "tun0", "en0"] { assert (try macos_unit(name)).err() == .Some(.BadName) }
+}

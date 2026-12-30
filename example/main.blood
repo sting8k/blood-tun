@@ -1,0 +1,64 @@
+/// tunping [NAME] [SECONDS]: opens a TUN device and answers IPv4 pings on it.
+namespace tun_example
+
+/// Turns a ping into its answer, in place. False for any other packet.
+fn answer(mut p: [u8]) -> bool {
+    if p.len() < 28 || p[0] != 0x45 || p[9] != 1 || p[20] != 8 { return false }
+    for i in 0..4 {
+        let b = p[12 + i]
+        p[12 + i] = p[16 + i]
+        p[16 + i] = b
+    }
+    p[20] = 0
+    let sum = p[22].to_u32() * 256 + p[23].to_u32() + 0x0800
+    if sum > 0xffff { sum = sum - 0xffff }
+    p[22] = (sum >> 8).to_u8()
+    p[23] = (sum & 255).to_u8()
+    true
+}
+
+fn serve(t: blood_tun.Tun, seconds: u64) needs { blood_tun.Kernel, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    std.sys.Poll.register_fd(mut poll, t.fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    // Another thread can end a wait with a waker. Here it only shows that this works.
+    let waker = poll.waker(std.sys.Token { raw: 2 })?
+    defer std.sys.Waker.release(move waker)
+    waker.wake()
+    let events: Vec<std.sys.PollEvent> = []
+    let buf: [u8; 2048] = [0; 2048]
+    let at = blood_tun.Tun.HEADROOM
+    let packets: u64 = 0
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    while std.sys.Clock.now() < until {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(500_000_000))?
+        if events.any({ e => e.token.raw == 2 }) { std.sys.Stdio.eprintln("woken by the waker") }
+        while t.recv(mut buf, at)? is .Some(packet) {
+            let end = at + packet.len()
+            packets += 1
+            if packets <= 5 { std.sys.Stdio.eprintln("packet of ${end - at} bytes, version ${buf[at] >> 4}") }
+            if answer(mut buf[at..end]) && !t.send(mut buf[..end], at)? { std.sys.Stdio.eprintln("no room, answer dropped") }
+        }
+    }
+    std.sys.Stdio.eprintln("$packets packets")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Clock } {
+    let name = std.sys.Env.arg(0) ?? ""
+    let seconds = std.num.parse_u64(std.sys.Env.arg(1) ?? "") ?? 20
+    provide { blood_tun.Live, Trace } {
+        match move (try blood_tun.Tun.open(name)) {
+            .Err(e) => { std.sys.Stdio.eprintln("open '$name': $e"); 1 }
+            .Ok(t) => {
+                defer blood_tun.Tun.close(move t)
+                std.sys.Stdio.eprintln("opened ${t.name()}")
+                try {
+                    std.sys.Stdio.eprintln("mtu ${t.mtu()?}")
+                    serve(t, seconds)?
+                    0
+                } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
+            }
+        }
+    }
+}

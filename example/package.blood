@@ -1,0 +1,7 @@
+/// Opens a TUN device and answers pings on it: how to use `blood_tun`, and its test on a real device.
+Package {
+    name: "tun_example"
+    entry: "tun_example.main"
+    caps: [.Stdio, .Env, .Clock, .Net]
+    deps: [Dep { name: "blood_tun", allow_ffi: true, caps: [] }]
+}

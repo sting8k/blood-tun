@@ -1,0 +1,101 @@
+namespace blood_tun
+
+// Numbers from the systems' C headers. std has the ones it does not list here.
+const AF_INET: i32 = 2
+const SOCK_DGRAM: i32 = 2
+const MACOS_AF_INET6: u8 = 30
+const MACOS_AF_SYSTEM: i32 = 32
+const MACOS_AF_SYS_CONTROL: u16 = 2
+const MACOS_SYSPROTO_CONTROL: i32 = 2
+const MACOS_UTUN_OPT_IFNAME: i32 = 2
+const MACOS_CTLIOCGINFO: u64 = 0xc0644e03
+const MACOS_SIOCGIFMTU: u64 = 0xc0206933
+const LINUX_SIOCGIFMTU: u64 = 0x8921
+const LINUX_TUNSETIFF: u64 = 0x400454ca
+const LINUX_IFF_TUN: u16 = 0x0001
+const LINUX_IFF_NO_PI: u16 = 0x1000
+const ENXIO: i32 = 6
+const ENODEV: i32 = 19
+
+/// Opens as `os` does it; only tests pass another system than this one.
+priv fn open_on(os: std.os.Os, name: str) -> Tun needs { Kernel } fails { Error } {
+    match os {
+        .MacOs => open_macos(name)?,
+        .Linux => open_linux(name)?,
+        .Windows | .Wasm => fail .Unsupported,
+    }
+}
+
+// The steps follow `CreateTUN` in wireguard-go's tun/tun_darwin.go; see LICENSE.
+priv fn open_macos(name: str) -> Tun needs { Kernel } fails { Error } {
+    let unit = macos_unit(name)?
+    let raw = Kernel.socket(MACOS_AF_SYSTEM, SOCK_DGRAM, MACOS_SYSPROTO_CONTROL) catch { e => fail refused("socket", e) }
+    errdefer close_raw(raw)
+    let _ = Kernel.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC) catch { e => fail refused("fcntl", e) }
+    let _ = Kernel.fcntl(raw, std.os.F_SETFL, std.os.O_NONBLOCK) catch { e => fail refused("fcntl", e) }
+    let info = block_with(4, "com.apple.net.utun_control")
+    let _ = Kernel.ioctl(raw, MACOS_CTLIOCGINFO, mut info) catch { e => fail refused("ioctl", e) }
+    let addr = SockaddrCtl {
+        len: 32
+        family: MACOS_AF_SYSTEM.to_u8()
+        sysaddr: MACOS_AF_SYS_CONTROL
+        id: std.bytes.load_u32_le(info.bytes, 0)
+        unit
+        reserved: [0; 5]
+    }
+    let _ = Kernel.connect(raw, addr, 32) catch { e => fail refused("connect", e) }
+    let got = Block { bytes: [0; 128] }
+    let len: u32 = 128
+    let _ = Kernel.getsockopt(raw, MACOS_SYSPROTO_CONTROL, MACOS_UTUN_OPT_IFNAME, mut got, mut len) catch { e => fail refused("getsockopt", e) }
+    Tun { fd: std.os.from_raw(raw), name: name_in(got), os: .MacOs }
+}
+
+/// `utun7` is unit 8; 0 lets the system pick.
+priv fn macos_unit(name: str) -> u32 fails { Error } {
+    if name.is_empty() { return 0 }
+    if !name.starts_with("utun") { fail .BadName }
+    let n = std.num.parse_u64(name[4..]) catch { _ => fail .BadName }
+    if n >= 65535 || "utun$n" != name { fail .BadName }
+    n.to_u32() + 1
+}
+
+priv fn open_linux(name: str) -> Tun needs { Kernel } fails { Error } {
+    if name.len() > 15 || std.bytes.find_byte(name, 0, name.len(), 0) < name.len() { fail .BadName }
+    let raw = Kernel.open(c"/dev/net/tun", std.os.O_RDWR | std.os.O_NONBLOCK | std.os.O_CLOEXEC) catch {
+        e => {
+            if e.code == std.os.ENOENT || e.code == ENXIO || e.code == ENODEV { fail .Unsupported }
+            fail refused("open", e)
+        }
+    }
+    errdefer close_raw(raw)
+    let req = block_with(0, name)
+    std.bytes.store_u16_le_slice(mut req.bytes, 16, LINUX_IFF_TUN | LINUX_IFF_NO_PI)
+    let _ = Kernel.ioctl(raw, LINUX_TUNSETIFF, mut req) catch {
+        e => {
+            if e.code == std.os.EINVAL { fail .BadName }
+            fail refused("ioctl", e)
+        }
+    }
+    Tun { fd: std.os.from_raw(raw), name: name_in(req), os: .Linux }
+}
+
+priv fn refused(move call: str, e: std.os.Errno) -> Error {
+    if e.code == std.os.EPERM || e.code == std.os.EACCES { return .NoPermission }
+    if e.code == std.os.EBUSY { return .NameInUse }
+    .Failed { call, errno: e.code }
+}
+
+/// Zeros, with `name` at byte `at`.
+priv fn block_with(at: u64, name: [u8]) -> Block {
+    let b = Block { bytes: [0; 128] }
+    for i in 0..name.len() { b.bytes[at + i] = name[i] }
+    b
+}
+
+/// The interface name both systems put in the first 16 bytes.
+priv fn name_in(b: Block) -> str { std.bytes.to_str(b.bytes[..std.bytes.find_byte(b.bytes, 0, 16, 0)]) ?? "" }
+
+priv fn close_raw(raw: i32) needs { Kernel } {
+    // Nothing is left to do about a descriptor that fails to close.
+    let _ = Kernel.close(raw) catch { std.os.Errno { .. } => 0 }
+}

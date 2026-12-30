@@ -1,0 +1,106 @@
+namespace blood_tun
+
+/// An open TUN device: a network interface whose packets come to this program. It never blocks;
+/// wait for packets with `fd` and `std.sys.Poll`. The device goes away with `close`, unless it was
+/// made persistent outside this package.
+pub linear struct Tun {
+    priv fd: std.os.Fd
+    priv name: str
+    priv os: std.os.Os
+}
+
+/// Why a device could not be opened.
+@derive(Eq, Show)
+pub enum Error {
+    /// macOS wants root. Linux wants `CAP_NET_ADMIN`, or a persistent device that belongs to this
+    /// user.
+    NoPermission
+    /// Another program has this device open.
+    NameInUse
+    /// Not a name for a TUN device here: macOS takes only `utun` and a number, Linux at most 15
+    /// bytes and no interface of another kind.
+    BadName
+    /// This system has no TUN devices, or on Linux no `/dev/net/tun`.
+    Unsupported
+    /// Any other refusal: the system call and its `errno`.
+    Failed { call: str, errno: i32 }
+}
+
+/// The free bytes `recv` and `send` need in front of a packet. macOS puts a header there; the rule
+/// is the same everywhere, so that a program that forgets it fails on every system.
+pub const Tun.HEADROOM: u64 = 4
+
+/// Opens the device `name`, or one the system picks when it is empty. This sets no address and
+/// does not bring the interface up. On Linux a persistent device nobody has open is reused.
+pub fn Tun.open(name: str) -> Tun needs { Kernel } fails { Error } { open_on(std.os.target(), name)? }
+
+/// The name the system knows the device by.
+pub fn Tun.name(t: Tun) -> str { t.name.clone() }
+
+/// The longest packet the interface takes now, in bytes.
+pub fn Tun.mtu(t: Tun) -> u32 needs { Kernel } fails { std.sys.IoError } {
+    let raw = Kernel.socket(AF_INET, SOCK_DGRAM, 0) catch { std.os.Errno { code } => fail std.sys.io_of(code, t.name) }
+    defer close_raw(raw)
+    let req = block_with(0, t.name)
+    let _ = Kernel.ioctl(raw, if t.os is .MacOs { MACOS_SIOCGIFMTU } else { LINUX_SIOCGIFMTU }, mut req) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, t.name)
+    }
+    std.bytes.load_u32_le(req.bytes, 16)
+}
+
+/// The descriptor, to register with `std.sys.Poll`. Read and write with `recv` and `send` only.
+pub fn Tun.fd(t: view Tun) -> std.os.BorrowedFd from { t } { t.fd.borrow() }
+
+/// Reads the next packet and returns it, or `.None` when none is waiting. It starts at
+/// `buf[offset]`; the `HEADROOM` bytes before that are overwritten. The system cuts off what does
+/// not fit, so give it `offset` plus the MTU.
+pub fn Tun.recv(t: Tun, mut buf: [u8], offset: u64) -> Option<[u8]> from { buf } needs { Kernel } fails { std.sys.IoError }
+    requires offset >= Tun.HEADROOM && offset < buf.len
+{
+    let head = header_len(t.os)
+    loop {
+        let n = Kernel.read(t.fd.borrow().raw_fd(), mut buf[offset - head..]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { return .None }
+                fail std.sys.io_of(code, t.name)
+            }
+        }
+        if n <= head.to_i64() { fail std.sys.io(.UnexpectedEof, t.name) }
+        return .Some(buf[offset..offset - head + n.to_u64()])
+    }
+}
+
+/// Sends the IP packet `buf[offset..]`; the `HEADROOM` bytes before it are overwritten. Returns
+/// `false` when the system has no room for it now, and the packet is not sent. Fails with
+/// `IoKind.Invalid` when it is empty or neither IPv4 nor IPv6.
+pub fn Tun.send(t: Tun, mut buf: [u8], offset: u64) -> bool needs { Kernel } fails { std.sys.IoError }
+    requires offset >= Tun.HEADROOM
+{
+    if buf.len() <= offset { fail std.sys.io(.Invalid, t.name) }
+    let family: u8 = match buf[offset] >> 4 {
+        4 => AF_INET.to_u8(),
+        6 => MACOS_AF_INET6,
+        _ => fail std.sys.io(.Invalid, t.name),
+    }
+    let head = header_len(t.os)
+    if head > 0 { std.bytes.store_u32_be_slice(mut buf, offset - head, family.to_u32()) }
+    loop {
+        let _ = Kernel.write(t.fd.borrow().raw_fd(), buf[offset - head..]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN || code == std.os.ENOBUFS { return false }
+                fail std.sys.io_of(code, t.name)
+            }
+        }
+        return true
+    }
+}
+
+pub fn Tun.close(move t: Tun) needs { Kernel } {
+    let Tun { fd, .. } = move t
+    close_raw(std.os.into_raw(move fd))
+}
+
+/// macOS puts the address family, 4 bytes in network order, before every packet.
+priv fn header_len(os: std.os.Os) -> u64 { if os is .MacOs { 4 } else { 0 } }
