@@ -26,7 +26,7 @@ priv fn open_on(os: std.os.Os, name: str) -> Tun needs { Kernel } fails { Error 
     }
 }
 
-// The steps follow `CreateTUN` in wireguard-go's tun/tun_darwin.go; see LICENSE.
+// The steps follow `CreateTUN` in wireguard-go's tun/tun_darwin.go; see NOTICE.
 priv fn open_macos(name: str) -> Tun needs { Kernel } fails { Error } {
     let unit = macos_unit(name)?
     let raw = Kernel.socket(MACOS_AF_SYSTEM, SOCK_DGRAM, MACOS_SYSPROTO_CONTROL) catch { e => fail refused("socket", e) }

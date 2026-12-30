@@ -1,0 +1,5 @@
+Two parts follow tun/tun_darwin.go of wireguard-go (golang.zx2c4.com/wireguard): the steps
+of `open_macos` in open.blood, and the header `Tun.send` writes on macOS in tun.blood. Its
+license is also MIT, with the same permission notice as in LICENSE:
+
+Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
