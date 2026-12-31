@@ -7,7 +7,7 @@ look the same on both, nothing is copied twice, and reading and sending use no h
 ## Install
 
 ```sh
-blood pkg add github:sting8k/blood-tun@v0.1.0 --name blood_tun --allow-ffi
+blood pkg add github:sting8k/blood-tun@v0.2.0 --name blood_tun --allow-ffi
 ```
 
 `--allow-ffi` lets the package make the system calls listed in its `package.blood`.
