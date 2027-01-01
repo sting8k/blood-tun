@@ -29,6 +29,12 @@ layer Trace: blood_tun.Kernel needs { blood_tun.Kernel, std.sys.Stdio } {
     fn close(fd: i32) -> i32 fails { std.os.Errno } {
         blood_tun.Kernel.close(fd) catch { e => fail told("close", e) }
     }
+    fn poll(mut fds: [blood_tun.PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } {
+        blood_tun.Kernel.poll(mut fds, timeout_ms) catch { e => fail told("poll", e) }
+    }
+    fn clock_gettime(clock: i32, mut now: blood_tun.Timespec) -> i32 fails { std.os.Errno } {
+        blood_tun.Kernel.clock_gettime(clock, mut now) catch { e => fail told("clock_gettime", e) }
+    }
 }
 
 fn told(call: str, e: std.os.Errno) -> std.os.Errno needs { std.sys.Stdio } {

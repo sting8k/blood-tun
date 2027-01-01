@@ -14,6 +14,9 @@ const LINUX_SIOCGIFMTU: u64 = 0x8921
 const LINUX_TUNSETIFF: u64 = 0x400454ca
 const LINUX_IFF_TUN: u16 = 0x0001
 const LINUX_IFF_NO_PI: u16 = 0x1000
+const MACOS_F_DUPFD_CLOEXEC: i32 = 67
+const LINUX_F_DUPFD_CLOEXEC: i32 = 1030
+const POLLNVAL: i16 = 32
 const ENXIO: i32 = 6
 const ENODEV: i32 = 19
 
@@ -47,7 +50,7 @@ priv fn open_macos(name: str) -> Tun needs { Kernel } fails { Error } {
     let got = Block { bytes: [0; 128] }
     let len: u32 = 128
     let _ = Kernel.getsockopt(raw, MACOS_SYSPROTO_CONTROL, MACOS_UTUN_OPT_IFNAME, mut got, mut len) catch { e => fail refused("getsockopt", e) }
-    Tun { fd: std.os.from_raw(raw), name: name_in(got), os: .MacOs }
+    Tun { raw, name: name_in(got), os: .MacOs }
 }
 
 /// `utun7` is unit 8; 0 lets the system pick.
@@ -76,7 +79,7 @@ priv fn open_linux(name: str) -> Tun needs { Kernel } fails { Error } {
             fail refused("ioctl", e)
         }
     }
-    Tun { fd: std.os.from_raw(raw), name: name_in(req), os: .Linux }
+    Tun { raw, name: name_in(req), os: .Linux }
 }
 
 priv fn refused(move call: str, e: std.os.Errno) -> Error {

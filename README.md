@@ -7,23 +7,26 @@ look the same on both, nothing is copied twice, and reading and sending use no h
 ## Install
 
 ```sh
-blood pkg add github:sting8k/blood-tun@v0.2.0 --name blood_tun --allow-ffi
+blood pkg add github:sting8k/blood-tun@v0.3.0 --name blood_tun --allow-ffi
 ```
 
-`--allow-ffi` lets the package make the system calls listed in its `package.blood`.
+`--allow-ffi` lets the package make these system calls and no others: `socket`, `connect`, `open`, `ioctl`,
+`getsockopt`, `fcntl`, `read`, `write`, `close`, `poll` and `clock_gettime`.
 
 ## Use
 
 ```blood
 namespace demo
 
-/// Sends every waiting packet back where it came from.
-pub fn echo(t: blood_tun.Tun) needs { blood_tun.Kernel } fails { std.sys.IoError } {
+/// Sends every packet back where it came from, until something arrives at `stop`.
+pub fn echo(t: blood_tun.Tun, stop: std.os.Fd) needs { blood_tun.Kernel } fails { std.sys.IoError } {
     let buf: [u8; 2048] = [0; 2048]
     let at = blood_tun.Tun.HEADROOM
-    while t.recv(mut buf, at)? is .Some(packet) {
-        let end = at + packet.len()
-        let _ = t.send(mut buf[..end], at)?
+    while t.wait([stop.borrow()], .None)? is .Some(ready) && !ready.lent(0) {
+        while t.recv(mut buf, at)? is .Some(packet) {
+            let end = at + packet.len()
+            let _ = t.send(mut buf[..end], at)?
+        }
     }
 }
 ```
@@ -51,13 +54,32 @@ with `caps: []`. Provide `Live` only around the code that handles the device.
 - **Buffer size:** the offset plus the MTU. The system cuts off a longer packet without a word.
 - **`recv`** gives `.None` when no packet is waiting. **`send`** gives `false` when the system has
   no room, and fails with `IoKind.Invalid` for a packet that is empty or neither IPv4 nor IPv6.
-- **Waiting:** the device never blocks. Register `t.fd()` with `std.sys.Poll`, next to your
-  sockets, and end a wait from elsewhere with a `Waker`. `Poll` needs a capability such as `.Net`
-  in your own package. `example/main.blood` does this.
+- **Waiting:** `wait` returns when the device or one of the descriptors you lend it, at most 15, can be
+  read, and `.None` when the time is up. One that is closed or broken counts as ready, and reading from it
+  says so. Lend it your sockets; `ready.lent(0)` is the first. To end a wait from elsewhere, lend a socket
+  for that and send something to it, as `example/main.blood` does.
+- **With `std.sys.Poll` instead:** `t.duplicate()` gives a second descriptor to register there. Only Blood's
+  `std.os.Libc` can make one, so your program then needs `ffi: Ffi {}` in its `package.blood`, and any code
+  in it can ask for all of libc. Close it as well: until then the device stays open.
 - **Tests:** put your own layer in place of `Kernel`, as `tun_tests.blood` does.
 
 `open` fails with `NoPermission`, `NameInUse`, `BadName`, `Unsupported` or `Failed { call, errno }`.
 macOS wants root. Linux wants `CAP_NET_ADMIN`, or a persistent device that belongs to the user.
+
+## From 0.2
+
+`Tun.fd` is gone: since Blood 0.0.29 only `std.os.Libc` can make the descriptor it returned. Wait with
+`wait`, which needs no more than `recv` does:
+
+```blood
+// 0.2
+std.sys.Poll.register_fd(mut poll, t.fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+let _ = std.sys.Poll.wait(mut poll, mut events, .Some(500_000_000))?
+// 0.3
+let ready = t.wait([socket.borrow()], .Some(500_000_000))?
+```
+
+A layer of your own for `Kernel` needs two more functions, `poll` and `clock_gettime`.
 
 ## What it does not do
 
@@ -83,6 +105,6 @@ run them, since they need privileges:
 | macOS | `blood build tun_example.main -o example/tunping`, then `sudo example/macos-test.sh` | root | passed on arm64 |
 | Linux | `example/build-linux.sh`, then `example/linux-test.sh` | Docker, with `NET_ADMIN` and `/dev/net/tun` in a container without network | passed on arm64 |
 
-Both runs covered opening by name, a taken name, the MTU, waiting with `Poll`, and receiving and
+Both runs covered opening by name, a taken name, the MTU, waiting, and receiving and
 sending IPv4. IPv6 is less proven: the Linux run received it, but only the fake kernel has seen it
 sent, or received on macOS. Not checked at all: x86-64, and persistent Linux devices.

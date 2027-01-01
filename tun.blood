@@ -1,10 +1,11 @@
 namespace blood_tun
 
 /// An open TUN device: a network interface whose packets come to this program. It never blocks;
-/// wait for packets with `fd` and `std.sys.Poll`. The device goes away with `close`, unless it was
-/// made persistent outside this package.
+/// wait for packets with `wait`. The device goes away with `close`, unless it was made persistent
+/// outside this package or a `duplicate` is still open.
 pub linear struct Tun {
-    priv fd: std.os.Fd
+    // Not a `std.os.Fd`: to make one takes `std.os.Libc`, which a user would then have to grant.
+    priv raw: i32
     priv name: str
     priv os: std.os.Os
 }
@@ -48,8 +49,81 @@ pub fn Tun.mtu(t: Tun) -> u32 needs { Kernel } fails { std.sys.IoError } {
     std.bytes.load_u32_le(req.bytes, 16)
 }
 
-/// The descriptor, to register with `std.sys.Poll`. Read and write with `recv` and `send` only.
-pub fn Tun.fd(t: view Tun) -> std.os.BorrowedFd from { t } { t.fd.borrow() }
+/// What `wait` found. Ready means that reading now does not wait: there is something to read, or
+/// that end is closed or broken, and the read says which.
+@derive(Copy, Eq, Show)
+pub struct Ready {
+    /// Call `recv` until it gives `.None`.
+    pub device: bool
+    priv lent: u16
+}
+
+/// Whether the descriptor at `index` of those lent to `wait` is ready.
+pub fn Ready.lent(r: Ready, index: u64) -> bool { index < Tun.LENT_MAX && r.lent >> index.to_u16() & 1 == 1 }
+
+/// The most descriptors `wait` takes.
+pub const Tun.LENT_MAX: u64 = 15
+
+/// Waits until a packet can be received or one of `lent` can be read, such as a socket of yours, or
+/// for `timeout_ns`; `.None` in there waits without end. Returns `.None` when the time is up. It only
+/// looks at `lent`, and neither reads nor closes them.
+///
+/// A `std.sys.Waker` cannot end this. Lend a socket for that, and send something to it.
+///
+/// Fails with `IoKind.Invalid` when the system cannot wait for one of them.
+pub fn Tun.wait(t: Tun, lent: [std.os.BorrowedFd], timeout_ns: Option<u64>) -> Option<Ready> needs { Kernel } fails { std.sys.IoError }
+    requires lent.len() <= Tun.LENT_MAX
+{
+    let fds: [PollFd; 16] = [PollFd { fd: t.raw, events: std.os.POLLIN, revents: 0 }; 16]
+    for i in 0..lent.len() {
+        fds[i + 1].fd = lent[i].raw_fd()
+        // The system passes over these, so nothing would ever come from a made-up descriptor.
+        if fds[i + 1].fd < 0 { fail std.sys.io(.Invalid, t.name) }
+    }
+    let until: Option<u64> = if timeout_ns is .Some(ns) { .Some(now(t)?.saturating_add(ns)) } else { .None }
+    loop {
+        let left_ms: i32 = match until {
+            .None => -1,
+            // Rounded up, or the last part of a millisecond would be spent asking again and again.
+            .Some(at) => std.num.min(at.saturating_sub(now(t)?).saturating_add(999_999) / 1_000_000, 1_000_000_000).to_i32(),
+        }
+        let count = Kernel.poll(mut fds[..lent.len() + 1], left_ms) catch {
+            // A signal: what is left of the time is worked out again above.
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.sys.io_of(code, t.name) }
+        }
+        if count > 0 { return .Some(ready_of(fds[..lent.len() + 1]) ?? { fail std.sys.io(.Invalid, t.name) }) }
+        if until is .Some(at) && now(t)? >= at { return .None }
+    }
+}
+
+/// `.None` when one of them is no descriptor the system can wait for.
+priv fn ready_of(fds: [PollFd]) -> Option<Ready> {
+    let bits: u16 = 0
+    for i in 0..fds.len() {
+        if fds[i].revents & POLLNVAL != 0 { return .None }
+        if fds[i].revents != 0 { bits |= 1u16 << i.to_u16() }
+    }
+    .Some(Ready { device: bits & 1 == 1, lent: bits >> 1 })
+}
+
+/// Nanoseconds on a clock that only goes forward.
+priv fn now(t: Tun) -> u64 needs { Kernel } fails { std.sys.IoError } {
+    let at = Timespec { sec: 0, nsec: 0 }
+    let _ = Kernel.clock_gettime(std.os.CLOCK_MONOTONIC, mut at) catch { std.os.Errno { code } => fail std.sys.io_of(code, t.name) }
+    at.sec.to_u64() * 1_000_000_000 + at.nsec.to_u64()
+}
+
+/// A second descriptor for the device, for a program that waits with `std.sys.Poll` and not with
+/// `wait`. Use it for that only. It takes `std.os.Libc`, so the program needs `ffi: Ffi {}` in its
+/// `package.blood`, and its code can then ask for all of libc.
+///
+/// It is yours to close, and the device stays open until it is, also after `Tun.close`. Both share
+/// one non-blocking mode: switched off on this one, `recv` would wait too. A child process does not
+/// inherit it.
+pub fn Tun.duplicate(t: Tun) -> std.os.Fd needs { Kernel, std.os.Libc } fails { std.sys.IoError } {
+    let call = if t.os is .MacOs { MACOS_F_DUPFD_CLOEXEC } else { LINUX_F_DUPFD_CLOEXEC }
+    std.os.from_raw(Kernel.fcntl(t.raw, call, 0) catch { std.os.Errno { code } => fail std.sys.io_of(code, t.name) })
+}
 
 /// Reads the next packet and returns it, or `.None` when none is waiting. It starts at
 /// `buf[offset]`; the `HEADROOM` bytes before that are overwritten. The system cuts off what does
@@ -59,7 +133,7 @@ pub fn Tun.recv(t: Tun, mut buf: [u8], offset: u64) -> Option<[u8]> from { buf }
 {
     let head = header_len(t.os)
     loop {
-        let n = Kernel.read(t.fd.borrow().raw_fd(), mut buf[offset - head..]) catch {
+        let n = Kernel.read(t.raw, mut buf[offset - head..]) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 if code == std.os.EAGAIN { return .None }
@@ -86,7 +160,7 @@ pub fn Tun.send(t: Tun, mut buf: [u8], offset: u64) -> bool needs { Kernel } fai
     let head = header_len(t.os)
     if head > 0 { std.bytes.store_u32_be_slice(mut buf, offset - head, family.to_u32()) }
     loop {
-        let _ = Kernel.write(t.fd.borrow().raw_fd(), buf[offset - head..]) catch {
+        let _ = Kernel.write(t.raw, buf[offset - head..]) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 if code == std.os.EAGAIN || code == std.os.ENOBUFS { return false }
@@ -98,8 +172,8 @@ pub fn Tun.send(t: Tun, mut buf: [u8], offset: u64) -> bool needs { Kernel } fai
 }
 
 pub fn Tun.close(move t: Tun) needs { Kernel } {
-    let Tun { fd, .. } = move t
-    close_raw(std.os.into_raw(move fd))
+    let Tun { raw, .. } = move t
+    close_raw(raw)
 }
 
 /// macOS puts the address family, 4 bytes in network order, before every packet.

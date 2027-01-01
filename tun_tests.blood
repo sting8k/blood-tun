@@ -11,6 +11,18 @@ struct World {
     nonblocking: bool = false
     close_on_exec: bool = false
     wrote: Vec<u8> = []
+    /// What each `poll` does in turn; then nothing comes until its time is up.
+    polls: Vec<Poll> = []
+    clock_ns: u64 = 5_000_000_000
+    /// The times `poll` was given.
+    waits: Vec<i32> = []
+}
+
+/// A `poll` that ends after `ms`: with `errno`, or with `came` for each descriptor.
+struct Poll {
+    ms: u64 = 0
+    errno: i32 = 0
+    came: Vec<i16> = []
 }
 
 layer FakeKernel(move world: Shared<Mutex<World>>): Kernel {
@@ -47,6 +59,22 @@ layer FakeKernel(move world: Shared<Mutex<World>>): Kernel {
         } }
     }
     fn close(fd: i32) -> i32 { world.with_mutex { w => { w.open -= 1; 0 } } }
+    fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } {
+        let now = world.with_mutex { w => {
+            w.waits.push(timeout_ms)
+            let p = if w.polls.is_empty() { Poll { ms: timeout_ms.to_u64() } } else { w.polls.remove(0) ?? Poll {} }
+            w.clock_ns += p.ms * 1_000_000
+            p
+        } }
+        if now.errno != 0 { fail std.os.Errno { code: now.errno } }
+        for i in 0..now.came.len() { fds[i].revents = now.came[i] }
+        now.came.filter({ e => e != 0 }).len().to_i32()
+    }
+    fn clock_gettime(clock: i32, mut now: Timespec) -> i32 {
+        let ns = world.with_mutex { w => w.clock_ns }
+        now = Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
+        0
+    }
 }
 
 priv fn step(w: World, call: str) -> i32 fails { std.os.Errno } {
@@ -160,4 +188,100 @@ test "a read without a packet is an error, and nothing waiting is not" {
 test "macOS takes utun and a plain number" {
     assert macos_unit("")? == 0 && macos_unit("utun0")? == 1 && macos_unit("utun65534")? == 65535
     for name in ["utun", "utun007", "utun-1", "utun65535", "tun0", "en0"] { assert (try macos_unit(name)).err() == .Some(.BadName) }
+}
+
+/// What `wait` gives with two made-up sockets lent to it, and the times `poll` was given.
+priv fn waited(polls: Vec<Poll>, timeout_ns: Option<u64>) -> (Result<Option<Ready>, std.sys.IoError>, Vec<i32>) needs { std.os.Libc } fails { Error } {
+    let world = Shared.new_mutex(World { polls: polls.clone() })
+    defer Shared.release_mutex(move world)
+    let got = provide { FakeKernel(world.share()) } {
+        let t = open_on(.Linux, "")?
+        defer Tun.close(move t)
+        let (a, b) = (std.os.from_raw(60), std.os.from_raw(61))
+        defer forget(move a)
+        defer forget(move b)
+        try t.wait([a.borrow(), b.borrow()], timeout_ns)
+    }
+    (move got, world.with_mutex { w => w.waits.clone() })
+}
+
+priv fn forget(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+
+test "a signal neither ends a wait nor starts its time again" {
+    provide { std.os.Libc } {
+        let signal = Poll { ms: 30, errno: std.os.EINTR }
+        let (got, waits) = waited([signal.clone(), signal.clone()], .Some(100_000_000))?
+        assert got is .Ok(.None) && waits == [100, 70, 40]
+        let (got, waits) = waited([signal.clone(), Poll { came: [1, 0, 0] }], .None)?
+        assert got is .Ok(.Some(r)) && r.device && waits == [-1, -1]
+        // Less than a millisecond is rounded up, so the last one does not spin.
+        let (got, waits) = waited([], .Some(1))?
+        assert got is .Ok(.None) && waits == [1]
+    }
+}
+
+test "what has ended or broken counts as ready, and what cannot be waited for is an error" {
+    provide { std.os.Libc } {
+        for event in [std.os.POLLIN, std.os.POLLHUP, std.os.POLLERR] {
+            for at in [0u64, 1, 2] {
+                let came: Vec<i16> = [0, 0, 0]
+                came[at] = event
+                let (got, _) = waited([Poll { came }], .None)?
+                assert got is .Ok(.Some(r)) && r.device == (at == 0) && r.lent(0) == (at == 1) && r.lent(1) == (at == 2) && !r.lent(2)
+            }
+        }
+        for came in [[POLLNVAL, 0, 0], [std.os.POLLIN, 0, POLLNVAL]] {
+            let (got, _) = waited([Poll { came: came.to_vec() }], .None)?
+            assert got is .Err(e) && e.kind is .Invalid
+        }
+    }
+    let world = Shared.new_mutex(World {})
+    defer Shared.release_mutex(move world)
+    provide { FakeKernel(world.share()) } {
+        let t = open_on(.Linux, "")?
+        defer Tun.close(move t)
+        let made_up = std.os.Fd.virtual(0) ?? { fail Error.BadName }
+        defer forget(move made_up)
+        assert (try t.wait([made_up.borrow()], .Some(0))) is .Err(e) && e.kind is .Invalid
+    }
+}
+
+const F_GETFD: i32 = 1
+
+// An ordinary socket stands in for the device here, which needs no privileges.
+test "the real kernel waits, wakes up, and makes a duplicate that no child inherits" {
+    provide { Live, std.os.Libc } {
+        let raw = Kernel.socket(AF_INET, SOCK_DGRAM, 0)?
+        let _ = Kernel.fcntl(raw, std.os.F_SETFL, std.os.O_NONBLOCK)?
+        let t = Tun { raw, name: "socket", os: std.os.target() }
+        defer Tun.close(move t)
+        let (mine, other) = std.os.unix_pair()?
+        defer std.os.close_quiet(move mine)
+        defer std.os.close_quiet(move other)
+
+        let before = now(t)?
+        assert t.wait([mine.borrow()], .Some(20_000_000))? is .None
+        assert now(t)? - before >= 20_000_000
+        assert Kernel.write(other.borrow().raw_fd(), "x")? == 1
+        for _ in 0..2 { assert t.wait([mine.borrow()], .None)? is .Some(r) && r.lent(0) && !r.device }
+        let buf: [u8; 4] = [0; 4]
+        assert Kernel.read(mine.borrow().raw_fd(), mut buf)? == 1
+        assert t.wait([mine.borrow()], .Some(0))? is .None
+        // Closed from the other end: that is seen, and the read then says what it is.
+        let (left, gone) = std.os.unix_pair()?
+        std.os.close_quiet(move gone)
+        defer std.os.close_quiet(move left)
+        assert t.wait([mine.borrow(), left.borrow()], .None)? is .Some(r) && r.lent(1) && !r.lent(0)
+        assert Kernel.read(left.borrow().raw_fd(), mut buf)? == 0
+
+        let second = t.duplicate()?
+        defer std.os.close_quiet(move second)
+        let fd = second.borrow().raw_fd()
+        assert fd != raw && Kernel.fcntl(fd, F_GETFD, 0)? & std.os.FD_CLOEXEC != 0
+        assert Kernel.fcntl(fd, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK != 0
+        // `fcntl` takes its last argument in a way of its own on macOS. Here it is the lowest number allowed.
+        let high = Kernel.fcntl(raw, if t.os is .MacOs { MACOS_F_DUPFD_CLOEXEC } else { LINUX_F_DUPFD_CLOEXEC }, 200)?
+        close_raw(high)
+        assert high >= 200
+    }
 }

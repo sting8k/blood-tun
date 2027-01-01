@@ -12,6 +12,8 @@ pub shareable service Kernel {
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno };
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno };
     fn close(fd: i32) -> i32 fails { std.os.Errno };
+    fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno };
+    fn clock_gettime(clock: i32, mut now: Timespec) -> i32 fails { std.os.Errno };
 }
 
 /// What `main` provides to reach real devices.
@@ -29,6 +31,8 @@ pub layer Kernel.Live: Kernel needs { Sys } {
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } { Sys.read(fd, mut buf)? }
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } { Sys.write(fd, buf)? }
     fn close(fd: i32) -> i32 fails { std.os.Errno } { Sys.close(fd)? }
+    fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } { Sys.poll(mut fds, timeout_ms)? }
+    fn clock_gettime(clock: i32, mut now: Timespec) -> i32 fails { std.os.Errno } { Sys.clock_gettime(clock, mut now)? }
 }
 
 /// The C functions behind `Kernel.Live`. Blood lets no test replace them, hence `Kernel`.
@@ -42,6 +46,23 @@ pub shareable extern service Sys {
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn clock_gettime(clock: i32, mut now: Timespec) -> i32 fails { std.os.Errno } = "clock_gettime"
+}
+
+/// C's `struct pollfd`: what to wait for on a descriptor, and in `revents` what came.
+@repr(C) @derive(Copy)
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+/// C's `struct timespec` on 64-bit systems.
+@repr(C) @derive(Copy)
+pub struct Timespec {
+    pub sec: i64
+    pub nsec: i64
 }
 
 /// Room for the C struct a call reads and fills in: an `ifreq` or macOS's `ctl_info`, 100 bytes

@@ -42,7 +42,7 @@ dev=$name
 
 mtu=$(ifconfig "$dev" | sed -n 's/.* mtu \([0-9]*\)$/\1/p')
 sleep 1; grep -qx "mtu $mtu" "$LOG"; step $? "reads the MTU that ifconfig shows: $mtu"
-grep -q '^woken by the waker' "$LOG"; step $? "waits with Poll, and a waker ends the wait"
+grep -q '^woken by the socket' "$LOG"; step $? "waits, and a socket lent to the wait ends it"
 
 out=$(ifconfig "$dev" inet $HERE $THERE up 2>&1); step $? "sets the address on $dev $out"
 out=$(limit 10 ping -n -c 3 -t 6 $THERE 2>&1); echo "$out" | grep -q '3 packets received'
